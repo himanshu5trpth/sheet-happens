@@ -325,6 +325,141 @@ def format_markdown(reports: list[WorkbookAuditReport]) -> str:
     return "\n".join(lines)
 
 
+def format_sarif(reports: list[WorkbookAuditReport]) -> str:
+    rules_map: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+
+    level_map = {
+        Severity.CORRUPTION: "error",
+        Severity.WARNING: "warning",
+        Severity.INFO: "note",
+    }
+
+    for rep in reports:
+        file_uri = Path(rep.file).as_posix()
+        for f in rep.findings:
+            if f.code not in rules_map:
+                rules_map[f.code] = {
+                    "id": f.code,
+                    "shortDescription": {"text": f"Sheet Happens rule {f.code}"},
+                    "fullDescription": {"text": f.message},
+                }
+
+            level = level_map.get(f.severity, "warning")
+            res_obj: dict[str, Any] = {
+                "ruleId": f.code,
+                "level": level,
+                "message": {"text": f"{f.sheet}!{f.cell}: {f.message}"},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": file_uri},
+                            "region": {
+                                "startLine": max(1, f.row),
+                                "startColumn": max(1, f.col),
+                            },
+                        }
+                    }
+                ],
+            }
+            results.append(res_obj)
+
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "sheet-happens",
+                        "version": __version__,
+                        "informationUri": "https://github.com/himanshu5trpth/sheet-happens",
+                        "rules": list(rules_map.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(sarif, indent=2, ensure_ascii=False) + "\n"
+
+
+def diff_workbooks(
+    old_path: Path,
+    new_path: Path,
+    args: argparse.Namespace,
+    cfg: dict[str, Any],
+    hgnc_map: dict[tuple[int, int], list[dict[str, str]]],
+) -> dict[str, Any]:
+    old_rep, _ = audit_file(old_path, args, cfg, hgnc_map)
+    new_rep, _ = audit_file(new_path, args, cfg, hgnc_map)
+
+    old_findings = {f"{f.sheet}!{f.cell}": f for f in old_rep.findings}
+    new_findings = {f"{f.sheet}!{f.cell}": f for f in new_rep.findings}
+
+    added_findings = [f.to_dict() for k, f in new_findings.items() if k not in old_findings]
+    removed_findings = [f.to_dict() for k, f in old_findings.items() if k not in new_findings]
+
+    new_coercions = [f for f in added_findings if f["code"] == "GENE_DATE_COERCION"]
+    changed_formulas = [f for f in added_findings if f["code"] == "STALE_FORMULA_CACHE"]
+
+    is_unchanged = (
+        len(added_findings) == 0
+        and len(removed_findings) == 0
+        and old_rep.sha256 == new_rep.sha256
+    )
+
+    return {
+        "old_file": str(old_path),
+        "new_file": str(new_path),
+        "unchanged": is_unchanged,
+        "added_findings_count": len(added_findings),
+        "removed_findings_count": len(removed_findings),
+        "newly_introduced_coercions": len(new_coercions),
+        "changed_formula_caches": len(changed_formulas),
+        "added_findings": added_findings,
+        "removed_findings": removed_findings,
+    }
+
+
+def format_diff_text(diff: dict[str, Any]) -> str:
+    lines = [
+        "Sheet Happens Workbook Diff Report",
+        "=" * 40,
+        f"Old File: {diff['old_file']}",
+        f"New File: {diff['new_file']}",
+        f"Status:   {'UNCHANGED' if diff['unchanged'] else 'CHANGED'}",
+        f"Added Findings: {diff['added_findings_count']} | Removed Findings: {diff['removed_findings_count']}",
+        f"Newly Introduced Gene Coercions: {diff['newly_introduced_coercions']}",
+        f"Changed Formula Caches:          {diff['changed_formula_caches']}",
+    ]
+    if diff["added_findings"]:
+        lines.append("\nNewly Introduced Findings:")
+        for f in diff["added_findings"]:
+            lines.append(f"  + [{f['severity']}] {f['code']} at {f['sheet']}!{f['cell']}: {f['message']}")
+    return "\n".join(lines) + "\n"
+
+
+def format_diff_markdown(diff: dict[str, Any]) -> str:
+    lines = [
+        "# Sheet Happens Workbook Diff Report",
+        "",
+        f"- Old File: `{diff['old_file']}`",
+        f"- New File: `{diff['new_file']}`",
+        f"- Status: **{'UNCHANGED' if diff['unchanged'] else 'CHANGED'}**",
+        f"- Newly Introduced Gene Coercions: **{diff['newly_introduced_coercions']}**",
+        f"- Changed Formula Caches: **{diff['changed_formula_caches']}**",
+        "",
+    ]
+    if diff["added_findings"]:
+        lines.append("## Newly Introduced Findings")
+        lines.append("| Severity | Code | Location | Message |")
+        lines.append("| --- | --- | --- | --- |")
+        for f in diff["added_findings"]:
+            lines.append(f"| {f['severity']} | `{f['code']}` | `{f['sheet']}!{f['cell']}` | {f['message']} |")
+    return "\n".join(lines) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sheetfix",
@@ -341,7 +476,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--locale", choices=["auto", "us", "eu"], default="auto", help="Numeric locale parser mode for CSV files.")
     p.add_argument("--output", "-o", metavar="FILE", help="Write report output to FILE instead of stdout.")
     p.add_argument("--html", metavar="FILE", help="Write offline dark-mode HTML Crime Scene Dossier to FILE.")
-    p.add_argument("--format", choices=["text", "json", "markdown"], default="text", help="Report output format.")
+    p.add_argument("--format", choices=["text", "json", "markdown", "sarif"], default="text", help="Report output format.")
+    p.add_argument("--diff", action="store_true", help="Compare two workbook versions cell by cell (requires 2 input files).")
+    p.add_argument("--key-col", help="Optional column header name to key rows for diff comparison.")
     p.add_argument("--fail-on", choices=["corruption", "warning"], help="Exit with code 1 when findings reach this threshold.")
     p.add_argument("--dry-run", action="store_true", help="Audit without writing --export-clean or --receipt files.")
     p.add_argument("--verbose", "-v", action="store_true", help="Print suggested fixes and flattened header previews.")
@@ -364,6 +501,26 @@ def main(argv: list[str] | None = None) -> int:
             print("sheetfix: no supported .xlsx/.xlsm/.csv/.tsv files found.", file=sys.stderr)
             return 2
         hgnc_map = load_hgnc_date_map()
+
+        if args.diff:
+            if len(inputs) < 2:
+                print("sheetfix: --diff requires two input files.", file=sys.stderr)
+                return 2
+            diff_res = diff_workbooks(inputs[0], inputs[1], args, cfg, hgnc_map)
+            if args.format == "json":
+                rendered = json.dumps(diff_res, indent=2, ensure_ascii=False) + "\n"
+            elif args.format == "markdown":
+                rendered = format_diff_markdown(diff_res)
+            else:
+                rendered = format_diff_text(diff_res)
+
+            if args.output:
+                out_p = Path(args.output)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(rendered, encoding="utf-8")
+            else:
+                sys.stdout.write(rendered)
+            return 0 if diff_res["unchanged"] else 1
 
         reports: list[WorkbookAuditReport] = []
         receipts: list[RepairReceipt] = []
@@ -403,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
             rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         elif args.format == "markdown":
             rendered = format_markdown(reports)
+        elif args.format == "sarif":
+            rendered = format_sarif(reports)
         else:
             rendered = format_text(reports, verbose=args.verbose, dry_run=args.dry_run)
 

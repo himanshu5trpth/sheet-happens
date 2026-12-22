@@ -219,6 +219,45 @@ class TestSheetHappensEngine(unittest.TestCase):
         self.assertIn("sheetfix", _run_cli("--help").stdout)
         self.assertEqual(_run_cli("--sheet", "Old_Draft_DoNotUse", str(FIXTURE / "biomarker_study_raw.xlsx")).returncode, 0)
 
+    def test_sarif_format_output_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.csv"
+            bad.write_text("gene,val\n1-Mar,10\n2-Sep,20,extra\n", encoding="utf-8")
+            res = _run_cli(str(bad), "--format", "sarif")
+            self.assertEqual(res.returncode, 0)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload.get("$schema"), "https://json.schemastore.org/sarif-2.1.0.json")
+            self.assertEqual(payload.get("version"), "2.1.0")
+            self.assertIn("runs", payload)
+            runs = payload["runs"]
+            self.assertEqual(len(runs), 1)
+            driver = runs[0]["tool"]["driver"]
+            self.assertEqual(driver["name"], "sheet-happens")
+            results = runs[0]["results"]
+            self.assertTrue(len(results) >= 2)
+            rule_ids = {r["ruleId"] for r in results}
+            self.assertIn("GENE_DATE_COERCION", rule_ids)
+            self.assertIn("RAGGED_ROW", rule_ids)
+            levels = {r["level"] for r in results}
+            self.assertTrue(levels.issubset({"error", "warning", "note"}))
+
+    def test_cli_diff_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "v1.csv"
+            f2 = Path(td) / "v2.csv"
+            f1.write_text("gene,val\nTP53,10\n", encoding="utf-8")
+            f2.write_text("gene,val\n1-Mar,10\n", encoding="utf-8")
+
+            res_same = _run_cli("--diff", str(f1), str(f1))
+            self.assertEqual(res_same.returncode, 0)
+            self.assertIn("UNCHANGED", res_same.stdout)
+
+            res_diff = _run_cli("--diff", str(f1), str(f2), "--format", "json")
+            self.assertEqual(res_diff.returncode, 1)
+            diff = json.loads(res_diff.stdout)
+            self.assertFalse(diff["unchanged"])
+            self.assertEqual(diff["newly_introduced_coercions"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
