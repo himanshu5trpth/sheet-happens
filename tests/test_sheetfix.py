@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +21,7 @@ sys.path.insert(0, str(SCRIPTS))
 import sheetfix  # noqa: E402
 from engine.csv_forensics import detect_numeric_locale, normalize_eu_number, repair_mojibake_cell  # noqa: E402
 from engine.formula_and_header_rescuer import sha256_file  # noqa: E402
-from engine.xlsx_openxml_inspector import excel_serial_to_iso  # noqa: E402
+from engine.xlsx_openxml_inspector import excel_serial_to_iso, expand_sqref_range  # noqa: E402
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
@@ -218,6 +219,271 @@ class TestSheetHappensEngine(unittest.TestCase):
         self.assertEqual(_run_cli("--version").returncode, 0)
         self.assertIn("sheetfix", _run_cli("--help").stdout)
         self.assertEqual(_run_cli("--sheet", "Old_Draft_DoNotUse", str(FIXTURE / "biomarker_study_raw.xlsx")).returncode, 0)
+
+    def test_sarif_format_output_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.csv"
+            bad.write_text("gene,val\n1-Mar,10\n2-Sep,20,extra\n", encoding="utf-8")
+            res = _run_cli(str(bad), "--format", "sarif")
+            self.assertEqual(res.returncode, 0)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload.get("$schema"), "https://json.schemastore.org/sarif-2.1.0.json")
+            self.assertEqual(payload.get("version"), "2.1.0")
+            self.assertIn("runs", payload)
+            runs = payload["runs"]
+            self.assertEqual(len(runs), 1)
+            driver = runs[0]["tool"]["driver"]
+            self.assertEqual(driver["name"], "sheet-happens")
+            results = runs[0]["results"]
+            self.assertTrue(len(results) >= 2)
+            rule_ids = {r["ruleId"] for r in results}
+            self.assertIn("GENE_DATE_COERCION", rule_ids)
+            self.assertIn("RAGGED_ROW", rule_ids)
+            levels = {r["level"] for r in results}
+            self.assertTrue(levels.issubset({"error", "warning", "note"}))
+
+    def test_cli_diff_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "v1.csv"
+            f2 = Path(td) / "v2.csv"
+            f1.write_text("gene,val\nTP53,10\n", encoding="utf-8")
+            f2.write_text("gene,val\n1-Mar,10\n", encoding="utf-8")
+
+            res_same = _run_cli("--diff", str(f1), str(f1))
+            self.assertEqual(res_same.returncode, 0)
+            self.assertIn("UNCHANGED", res_same.stdout)
+
+            res_diff = _run_cli("--diff", str(f1), str(f2), "--format", "json")
+            self.assertEqual(res_diff.returncode, 1)
+            diff = json.loads(res_diff.stdout)
+            self.assertFalse(diff["unchanged"])
+            self.assertEqual(diff["newly_introduced_coercions"], 1)
+
+    def test_ods_reader_with_minimal_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ods_path = Path(td) / "sample.ods"
+            content_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+                'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">\n'
+                '  <office:body>\n'
+                '    <office:spreadsheet>\n'
+                '      <table:table table:name="GeneData">\n'
+                '        <table:table-row>\n'
+                '          <table:table-cell office:value-type="string"><text:p>gene</text:p></table:table-cell>\n'
+                '          <table:table-cell office:value-type="string"><text:p>val</text:p></table:table-cell>\n'
+                '        </table:table-row>\n'
+                '        <table:table-row>\n'
+                '          <table:table-cell office:value-type="string"><text:p>1-Mar</text:p></table:table-cell>\n'
+                '          <table:table-cell office:value-type="float"><text:p>10</text:p></table:table-cell>\n'
+                '        </table:table-row>\n'
+                '      </table:table>\n'
+                '    </office:spreadsheet>\n'
+                '  </office:body>\n'
+                '</office:document-content>'
+            )
+            with zipfile.ZipFile(ods_path, "w") as zf:
+                zf.writestr("content.xml", content_xml)
+
+            res = _run_cli(str(ods_path), "--format", "json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            rep = json.loads(res.stdout)["reports"][0]
+            self.assertEqual(rep["sheets"][0]["name"], "GeneData")
+            codes = {f["code"] for f in rep["findings"]}
+            self.assertIn("GENE_DATE_COERCION", codes)
+
+    def test_conditional_formatting_fill_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            xlsx_path = Path(td) / "cond_fmt.xlsx"
+            workbook_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">\n'
+                '  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>\n'
+                '</workbook>'
+            )
+            styles_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">\n'
+                '  <dxfs count="1">\n'
+                '    <dxf>\n'
+                '      <fill><patternFill patternType="solid"><fgColor rgb="FFFF0000"/></patternFill></fill>\n'
+                '    </dxf>\n'
+                '  </dxfs>\n'
+                '</styleSheet>'
+            )
+            sheet_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">\n'
+                '  <sheetData>\n'
+                '    <row r="1"><c r="A1" t="s"><v>0</v></c></row>\n'
+                '    <row r="2"><c r="A2"><v>100</v></c></row>\n'
+                '  </sheetData>\n'
+                '  <conditionalFormatting sqref="A2">\n'
+                '    <cfRule type="cellIs" operator="greaterThan" dxfId="0" priority="1"><formula>50</formula></cfRule>\n'
+                '  </conditionalFormatting>\n'
+                '</worksheet>'
+            )
+            rels_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+                '  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>\n'
+                '</Relationships>'
+            )
+
+            with zipfile.ZipFile(xlsx_path, "w") as zf:
+                zf.writestr("xl/workbook.xml", workbook_xml)
+                zf.writestr("xl/styles.xml", styles_xml)
+                zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+                zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+                zf.writestr("xl/sharedStrings.xml", '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Header</t></si></sst>')
+
+            res = _run_cli(str(xlsx_path), "--format", "json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            rep = json.loads(res.stdout)["reports"][0]
+            cond_findings = [f for f in rep["findings"] if f["code"] == "COLOR_ONLY_ENCODING" and f.get("details", {}).get("source") == "conditional"]
+            self.assertEqual(len(cond_findings), 1)
+            self.assertEqual(cond_findings[0]["cell"], "A2")
+
+
+    def test_conditional_formatting_false_rule_and_large_sqref_are_safe(self) -> None:
+        self.assertEqual(len(expand_sqref_range("A1:XFD1048576")), 10000)
+        with tempfile.TemporaryDirectory() as td:
+            xlsx_path = Path(td) / "cond_false.xlsx"
+            workbook_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            )
+            styles_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<dxfs count="1"><dxf><fill><patternFill patternType="solid">'
+                '<fgColor rgb="FFFF0000"/></patternFill></fill></dxf></dxfs></styleSheet>'
+            )
+            sheet_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Header</t></is></c></row>'
+                '<row r="2"><c r="A2"><v>10</v></c></row>'
+                '<row r="3"><c r="A3"><v>100</v></c></row></sheetData>'
+                '<conditionalFormatting sqref="A2:A3">'
+                '<cfRule type="cellIs" operator="greaterThan" dxfId="0" priority="1">'
+                '<formula>50</formula></cfRule></conditionalFormatting></worksheet>'
+            )
+            rels_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                'Target="worksheets/sheet1.xml"/></Relationships>'
+            )
+            with zipfile.ZipFile(xlsx_path, "w") as zf:
+                zf.writestr("xl/workbook.xml", workbook_xml)
+                zf.writestr("xl/styles.xml", styles_xml)
+                zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+                zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+            res = _run_cli(str(xlsx_path), "--format", "json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            rep = json.loads(res.stdout)["reports"][0]
+            cells = [
+                f["cell"] for f in rep["findings"]
+                if f["code"] == "COLOR_ONLY_ENCODING" and f.get("details", {}).get("source") == "conditional"
+            ]
+            self.assertEqual(cells, ["A3"])
+
+    def test_diff_key_col_reports_changed_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "old.csv"
+            f2 = Path(td) / "new.csv"
+            f1.write_text("id,gene,val\n1,TP53,10\n2,BRCA1,20\n3,EGFR,30\n", encoding="utf-8")
+            f2.write_text("id,gene,val\n2,BRCA1,25\n1,TP53,10\n4,MYC,40\n", encoding="utf-8")
+            res = _run_cli("--diff", "--key-col", "id", str(f1), str(f2), "--format", "json")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            diff = json.loads(res.stdout)
+            self.assertEqual(diff["added_rows_count"], 1)
+            self.assertEqual(diff["removed_rows_count"], 1)
+            self.assertEqual(diff["changed_rows_count"], 1)
+            self.assertEqual(diff["changed_rows"][0]["key"], "2")
+            self.assertEqual(
+                diff["changed_rows"][0]["changes"],
+                [{"column": "val", "old": "20", "new": "25"}],
+            )
+            text = _run_cli("--diff", "--key-col", "id", str(f1), str(f2))
+            self.assertIn("Changed Contents", text.stdout)
+            self.assertIn("20 -> 25", text.stdout)
+
+    def test_ods_repeated_merged_and_date_cells(self) -> None:
+        from engine.ods_inspector import inspect_ods_file
+
+        with tempfile.TemporaryDirectory() as td:
+            ods_path = Path(td) / "sample.ods"
+            content_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+                'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                '<office:body><office:spreadsheet><table:table table:name="Data">'
+                '<table:table-row>'
+                '<table:table-cell office:value-type="string" table:number-columns-spanned="2">'
+                '<text:p>gene</text:p></table:table-cell>'
+                '<table:covered-table-cell/>'
+                '<table:table-cell office:value-type="string"><text:p>when</text:p></table:table-cell>'
+                '</table:table-row>'
+                '<table:table-row table:number-rows-repeated="2">'
+                '<table:table-cell office:value-type="string" table:number-columns-repeated="2">'
+                '<text:p>TP53</text:p></table:table-cell>'
+                '<table:table-cell office:value-type="date" office:date-value="2026-03-01">'
+                '<text:p>01/03/2026</text:p></table:table-cell>'
+                '</table:table-row>'
+                '<table:table-row table:number-rows-repeated="1000000">'
+                '<table:table-cell/></table:table-row>'
+                '</table:table></office:spreadsheet></office:body></office:document-content>'
+            )
+            with zipfile.ZipFile(ods_path, "w") as zf:
+                zf.writestr("content.xml", content_xml)
+            sheet = inspect_ods_file(ods_path)[0]
+            self.assertEqual(sheet.merges[0].ref, "A1:B1")
+            self.assertEqual(sheet.cells[(2, 2)].value, "TP53")
+            self.assertEqual(sheet.cells[(3, 1)].value, "TP53")
+            self.assertTrue(sheet.cells[(2, 3)].is_date_fmt)
+            self.assertEqual(sheet.cells[(2, 3)].date_iso, "2026-03-01")
+            self.assertLessEqual(sheet.max_row, 1048576)
+
+    def test_formula_large_range_is_bounded(self) -> None:
+        from engine.models import ParsedSheet
+        from engine.formula_and_header_rescuer import _SafeFormulaEvaluator, _FormulaError
+
+        sheet = ParsedSheet(
+            name="Sheet1", index=1, sheet_id="1", state="visible", path="",
+            date1904=False, max_row=1, max_col=1,
+        )
+        with self.assertRaises(_FormulaError):
+            _SafeFormulaEvaluator(sheet).evaluate("SUM(A1:A100000000)")
+
+    def test_cross_sheet_formula_evaluation_and_circular_protection(self) -> None:
+        from engine.models import ParsedCell, ParsedSheet
+        from engine.formula_and_header_rescuer import _SafeFormulaEvaluator, _FormulaError
+
+        s1 = ParsedSheet(name="Sheet1", index=1, sheet_id="1", state="visible", path="", date1904=False, max_row=2, max_col=2)
+        s1.cells[(1, 1)] = ParsedCell(ref="A1", row=1, col=1, raw_type="n", value=10)
+        s1.cells[(1, 2)] = ParsedCell(ref="B1", row=1, col=2, raw_type="n", value=20)
+
+        s2 = ParsedSheet(name="Sheet2", index=2, sheet_id="2", state="visible", path="", date1904=False, max_row=1, max_col=1)
+        s2.cells[(1, 1)] = ParsedCell(ref="A1", row=1, col=1, raw_type="str", value=30, formula="SUM(Sheet1!A1:B1)", cached_value="30")
+
+        wb_map = {"sheet1": s1, "sheet2": s2}
+
+        ev = _SafeFormulaEvaluator(s2, workbook_sheets=wb_map)
+        self.assertEqual(ev.evaluate("SUM(Sheet1!A1:B1)"), 30.0)
+
+        s1.cells[(2, 1)] = ParsedCell(ref="A2", row=2, col=1, raw_type="str", value=0, formula="Sheet2!A2")
+        s2.cells[(2, 1)] = ParsedCell(ref="A2", row=2, col=1, raw_type="str", value=0, formula="Sheet1!A2")
+
+        ev_circ = _SafeFormulaEvaluator(s1, workbook_sheets=wb_map)
+        with self.assertRaises(_FormulaError):
+            ev_circ.evaluate("Sheet2!A2")
 
 
 if __name__ == "__main__":

@@ -51,16 +51,28 @@ class _FormulaError(Exception):
 class _SafeFormulaEvaluator:
     """Recursive-descent evaluator for SUM/AVERAGE/MIN/MAX/COUNT and +-*/ (no eval!)."""
 
-    def __init__(self, sheet: ParsedSheet, _depth: int = 0) -> None:
+    def __init__(
+        self,
+        sheet: ParsedSheet,
+        _depth: int = 0,
+        workbook_sheets: dict[str, ParsedSheet] | None = None,
+        visited: set[tuple[str, int, int]] | None = None,
+        _range_budget: list[int] | None = None,
+    ) -> None:
         self.sheet = sheet
         self._depth = _depth
+        self.workbook_sheets = workbook_sheets or {}
+        self.visited = set(visited) if visited is not None else set()
         self.tokens: list[tuple[str, str]] = []
         self.pos = 0
+        self._range_budget = _range_budget if _range_budget is not None else [50000]
 
     def evaluate(self, formula: str) -> float:
         if self._depth > 8:
             raise _FormulaError("formula nesting depth exceeded")
         expr = formula.lstrip("=").strip()
+        if len(expr) > 10000:
+            raise _FormulaError("formula too large")
         if not expr:
             raise _FormulaError("empty formula")
         self.tokens = []
@@ -121,21 +133,42 @@ class _SafeFormulaEvaluator:
             return -self._parse_unary()
         return self._parse_primary()
 
-    def _cell_numeric(self, row: int, col: int) -> float | None:
-        cell = self.sheet.cells.get((row, col))
-        if cell is None or cell.value is None:
+    def _resolve_sheet(self, s_name: str) -> ParsedSheet:
+        clean = s_name.strip("'")
+        target = self.workbook_sheets.get(clean.lower())
+        if target is None:
+            raise _FormulaError(f"unknown/external sheet {s_name}")
+        return target
+
+    def _cell_numeric(self, row: int, col: int, target_sheet: ParsedSheet | None = None) -> float | None:
+        sh = target_sheet or self.sheet
+        node_key = (sh.name.lower(), row, col)
+        if node_key in self.visited:
+            raise _FormulaError(f"circular reference detected at {sh.name}!{col_index_to_letters(col)}{row}")
+
+        cell = sh.cells.get((row, col))
+        if cell is None:
             return None
-        if isinstance(cell.value, bool):
+        if cell.formula:
+            try:
+                sub_visited = set(self.visited)
+                sub_visited.add(node_key)
+                sub = _SafeFormulaEvaluator(
+                    sh,
+                    self._depth + 1,
+                    self.workbook_sheets,
+                    sub_visited,
+                    self._range_budget,
+                )
+                return sub.evaluate(cell.formula)
+            except _FormulaError as err:
+                if "circular reference" in str(err) or "nesting depth" in str(err):
+                    raise
+                pass
+        if cell.value is None or isinstance(cell.value, bool):
             return None
         if isinstance(cell.value, (int, float)):
             return float(cell.value)
-        if cell.formula:
-            # Prefer recomputed value for chained formulas
-            try:
-                sub = _SafeFormulaEvaluator(self.sheet, self._depth + 1)
-                return sub.evaluate(cell.formula)
-            except _FormulaError:
-                pass
         if isinstance(cell.value, str):
             if cell.value in EXCEL_ERRORS:
                 raise _FormulaError(f"upstream error {cell.value}")
@@ -145,27 +178,45 @@ class _SafeFormulaEvaluator:
                 return None
         return None
 
-    def _expand_range(self, ref_range: str) -> list[float]:
+    def _expand_range(self, ref_range: str, target_sheet: ParsedSheet | None = None) -> list[float]:
         left, right = ref_range.split(":", 1)
         r1, c1 = self._parse_ref_coords(left)
         r2, c2 = self._parse_ref_coords(right)
         rmin, rmax = min(r1, r2), max(r1, r2)
         cmin, cmax = min(c1, c2), max(c1, c2)
-        if (rmax - rmin + 1) * (cmax - cmin + 1) > 10000:
+        area = (rmax - rmin + 1) * (cmax - cmin + 1)
+        if area > 10000 or area > self._range_budget[0]:
             raise _FormulaError("range too large")
+        self._range_budget[0] -= area
         vals: list[float] = []
         for r in range(rmin, rmax + 1):
             for c in range(cmin, cmax + 1):
-                v = self._cell_numeric(r, c)
+                v = self._cell_numeric(r, c, target_sheet=target_sheet)
                 if v is not None:
                     vals.append(v)
         return vals
 
+    def _eval_sheetref(self, token_val: str) -> list[float]:
+        if "!" not in token_val:
+            raise _FormulaError(f"bad sheetref {token_val}")
+        s_part, ref_part = token_val.split("!", 1)
+        sh = self._resolve_sheet(s_part)
+        if ":" in ref_part:
+            return self._expand_range(ref_part, target_sheet=sh)
+        else:
+            r, c = self._parse_ref_coords(ref_part)
+            val = self._cell_numeric(r, c, target_sheet=sh)
+            return [0.0 if val is None else val]
+
     def _parse_ref_coords(self, ref: str) -> tuple[int, int]:
-        m = re.match(r"^\$?([A-Za-z]+)\$?(\d+)$", ref)
+        m = re.match(r"^\$?([A-Za-z]{1,3})\$?(\d{1,7})$", ref)
         if not m:
             raise _FormulaError(f"bad ref {ref}")
-        return int(m.group(2)), col_letters_to_index(m.group(1))
+        row = int(m.group(2))
+        col = col_letters_to_index(m.group(1))
+        if not (1 <= row <= 1048576 and 1 <= col <= 16384):
+            raise _FormulaError(f"ref out of bounds {ref}")
+        return row, col
 
     def _parse_arg_values(self) -> list[float]:
         values: list[float] = []
@@ -174,7 +225,7 @@ class _SafeFormulaEvaluator:
             if tok and tok[0] == "RANGE":
                 values.extend(self._expand_range(self._consume()[1]))
             elif tok and tok[0] == "SHEETREF":
-                raise _FormulaError("cross-sheet reference skipped")
+                values.extend(self._eval_sheetref(self._consume()[1]))
             else:
                 values.append(self._parse_expr())
             nxt = self._peek()
@@ -198,7 +249,9 @@ class _SafeFormulaEvaluator:
             num = self._cell_numeric(r, c)
             return 0.0 if num is None else num
         if kind == "SHEETREF":
-            raise _FormulaError("cross-sheet reference skipped")
+            self._consume()
+            vals = self._eval_sheetref(val)
+            return vals[0] if vals else 0.0
         if kind == "OP" and val == "(":
             self._consume()
             inner = self._parse_expr()
@@ -318,10 +371,17 @@ def audit_formulas_and_colors(
     file_label: str,
     sheet: ParsedSheet,
     header_depth: int,
+    workbook_sheets: dict[str, ParsedSheet] | list[ParsedSheet] | None = None,
 ) -> tuple[list[CellFinding], dict[str, int]]:
     """Audit formula cache drift and color-only cell fills."""
     findings: list[CellFinding] = []
     color_counts: dict[str, int] = {}
+
+    wb_map: dict[str, ParsedSheet] = {}
+    if isinstance(workbook_sheets, list):
+        wb_map = {s.name.lower(): s for s in workbook_sheets}
+    elif isinstance(workbook_sheets, dict):
+        wb_map = {str(k).lower(): v for k, v in workbook_sheets.items()}
 
     for r_idx in sorted(sheet.rows):
         row_cells = sheet.rows[r_idx]
@@ -336,7 +396,7 @@ def audit_formulas_and_colors(
                     cached_num = math.nan
                 if not math.isnan(cached_num):
                     try:
-                        evaluator = _SafeFormulaEvaluator(sheet)
+                        evaluator = _SafeFormulaEvaluator(sheet, workbook_sheets=wb_map)
                         expected = evaluator.evaluate(cell.formula)
                         tol = max(1e-6, 1e-6 * abs(expected))
                         if abs(expected - cached_num) > tol:
@@ -387,7 +447,11 @@ def audit_formulas_and_colors(
                         ),
                         raw_value=cell.value,
                         suggested_fix="Re-run with --extract-color-labels to persist fill colors into _cell_highlight_color.",
-                        details={"fill_hex": cell.fill_hex, "fill_name": cell.fill_name},
+                        details={
+                            "fill_hex": cell.fill_hex,
+                            "fill_name": cell.fill_name,
+                            "source": getattr(cell, "fill_source", "static"),
+                        },
                     )
                 )
 
