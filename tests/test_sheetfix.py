@@ -219,6 +219,28 @@ class TestSheetHappensEngine(unittest.TestCase):
         self.assertIn("sheetfix", _run_cli("--help").stdout)
         self.assertEqual(_run_cli("--sheet", "Old_Draft_DoNotUse", str(FIXTURE / "biomarker_study_raw.xlsx")).returncode, 0)
 
+    def test_sarif_format_output_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.csv"
+            bad.write_text("gene,val\n1-Mar,10\n2-Sep,20,extra\n", encoding="utf-8")
+            res = _run_cli(str(bad), "--format", "sarif")
+            self.assertEqual(res.returncode, 0)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload.get("$schema"), "https://json.schemastore.org/sarif-2.1.0.json")
+            self.assertEqual(payload.get("version"), "2.1.0")
+            self.assertIn("runs", payload)
+            runs = payload["runs"]
+            self.assertEqual(len(runs), 1)
+            driver = runs[0]["tool"]["driver"]
+            self.assertEqual(driver["name"], "sheet-happens")
+            results = runs[0]["results"]
+            self.assertTrue(len(results) >= 2)
+            rule_ids = {r["ruleId"] for r in results}
+            self.assertIn("GENE_DATE_COERCION", rule_ids)
+            self.assertIn("RAGGED_ROW", rule_ids)
+            levels = {r["level"] for r in results}
+            self.assertTrue(levels.issubset({"error", "warning", "note"}))
+
 
 if __name__ == "__main__":
     unittest.main()

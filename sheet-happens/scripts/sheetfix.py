@@ -325,6 +325,65 @@ def format_markdown(reports: list[WorkbookAuditReport]) -> str:
     return "\n".join(lines)
 
 
+def format_sarif(reports: list[WorkbookAuditReport]) -> str:
+    rules_map: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+
+    level_map = {
+        Severity.CORRUPTION: "error",
+        Severity.WARNING: "warning",
+        Severity.INFO: "note",
+    }
+
+    for rep in reports:
+        file_uri = Path(rep.file).as_posix()
+        for f in rep.findings:
+            if f.code not in rules_map:
+                rules_map[f.code] = {
+                    "id": f.code,
+                    "shortDescription": {"text": f"Sheet Happens rule {f.code}"},
+                    "fullDescription": {"text": f.message},
+                }
+
+            level = level_map.get(f.severity, "warning")
+            res_obj: dict[str, Any] = {
+                "ruleId": f.code,
+                "level": level,
+                "message": {"text": f"{f.sheet}!{f.cell}: {f.message}"},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": file_uri},
+                            "region": {
+                                "startLine": max(1, f.row),
+                                "startColumn": max(1, f.col),
+                            },
+                        }
+                    }
+                ],
+            }
+            results.append(res_obj)
+
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "sheet-happens",
+                        "version": __version__,
+                        "informationUri": "https://github.com/himanshu5trpth/sheet-happens",
+                        "rules": list(rules_map.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(sarif, indent=2, ensure_ascii=False) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sheetfix",
@@ -341,7 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--locale", choices=["auto", "us", "eu"], default="auto", help="Numeric locale parser mode for CSV files.")
     p.add_argument("--output", "-o", metavar="FILE", help="Write report output to FILE instead of stdout.")
     p.add_argument("--html", metavar="FILE", help="Write offline dark-mode HTML Crime Scene Dossier to FILE.")
-    p.add_argument("--format", choices=["text", "json", "markdown"], default="text", help="Report output format.")
+    p.add_argument("--format", choices=["text", "json", "markdown", "sarif"], default="text", help="Report output format.")
     p.add_argument("--fail-on", choices=["corruption", "warning"], help="Exit with code 1 when findings reach this threshold.")
     p.add_argument("--dry-run", action="store_true", help="Audit without writing --export-clean or --receipt files.")
     p.add_argument("--verbose", "-v", action="store_true", help="Print suggested fixes and flattened header previews.")
@@ -403,6 +462,8 @@ def main(argv: list[str] | None = None) -> int:
             rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         elif args.format == "markdown":
             rendered = format_markdown(reports)
+        elif args.format == "sarif":
+            rendered = format_sarif(reports)
         else:
             rendered = format_text(reports, verbose=args.verbose, dry_run=args.dry_run)
 
