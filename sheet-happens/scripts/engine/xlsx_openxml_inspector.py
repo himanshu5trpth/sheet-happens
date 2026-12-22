@@ -258,13 +258,34 @@ def _resolve_color_elem(color_elem: ET.Element) -> str | None:
     return None
 
 
-def _parse_styles(zf: zipfile.ZipFile, names: set[str]) -> list[dict[str, Any]]:
+def expand_sqref_range(sqref_str: str) -> list[tuple[int, int]]:
+    coords: list[tuple[int, int]] = []
+    for part in sqref_str.split():
+        if ":" in part:
+            start_s, end_s = part.split(":", 1)
+            p1 = parse_cell_ref(start_s)
+            p2 = parse_cell_ref(end_s)
+            if p1 and p2:
+                r1, c1 = p1
+                r2, c2 = p2
+                for r in range(min(r1, r2), max(r1, r2) + 1):
+                    for c in range(min(c1, c2), max(c1, c2) + 1):
+                        coords.append((r, c))
+        else:
+            p = parse_cell_ref(part)
+            if p:
+                coords.append(p)
+    return coords
+
+
+def _parse_styles(zf: zipfile.ZipFile, names: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if "xl/styles.xml" not in names:
-        return []
+        return [], []
     root = _safe_read_xml(zf, "xl/styles.xml")
     custom_fmts: dict[int, str] = {}
     fills: list[tuple[str | None, str]] = []
     cell_xfs: list[dict[str, Any]] = []
+    dxfs: list[dict[str, Any]] = []
 
     for child in root:
         name = _local(child.tag)
@@ -294,6 +315,26 @@ def _parse_styles(zf: zipfile.ZipFile, names: set[str]) -> list[dict[str, Any]]:
                                 fg_hex = _resolve_color_elem(c)
                                 break
                 fills.append((fg_hex, ptype))
+        elif name == "dxfs":
+            for dxf in child:
+                if _local(dxf.tag) != "dxf":
+                    continue
+                fg_hex: str | None = None
+                ptype = "none"
+                for sub in dxf:
+                    if _local(sub.tag) == "fill":
+                        for pf in sub:
+                            if _local(pf.tag) == "patternFill":
+                                ptype = pf.attrib.get("patternType", "none")
+                                for c in pf:
+                                    if _local(c.tag) in ("fgColor", "bgColor"):
+                                        color_cand = _resolve_color_elem(c)
+                                        if color_cand:
+                                            fg_hex = color_cand
+                                            break
+                fill_name = describe_fill_color(fg_hex)
+                fg_hex_clean = f"#{fg_hex}" if fill_name else None
+                dxfs.append({"fill_hex": fg_hex_clean, "fill_name": fill_name, "pattern_type": ptype})
         elif name == "cellXfs":
             for xf in child:
                 if _local(xf.tag) != "xf":
@@ -327,7 +368,7 @@ def _parse_styles(zf: zipfile.ZipFile, names: set[str]) -> list[dict[str, Any]]:
                         "pattern_type": ptype,
                     }
                 )
-    return cell_xfs
+    return cell_xfs, dxfs
 
 
 def _parse_rels(zf: zipfile.ZipFile, names: set[str]) -> dict[str, str]:
@@ -368,6 +409,7 @@ def _parse_worksheet(
     date1904: bool,
     shared_strings: list[str],
     styles: list[dict[str, Any]],
+    dxfs: list[dict[str, Any]] | None = None,
 ) -> ParsedSheet:
     root = _safe_read_xml(zf, path)
     hidden_rows: list[int] = []
@@ -378,6 +420,22 @@ def _parse_worksheet(
     shared_formulas: dict[str, str] = {}
     max_row = 0
     max_col = 0
+
+    dxfs_list = dxfs or []
+    cond_fills: dict[tuple[int, int], dict[str, Any]] = {}
+    for cf_node in root.findall(".//{*}conditionalFormatting"):
+        sqref = cf_node.attrib.get("sqref", "")
+        for rule_node in cf_node.findall(".//{*}cfRule"):
+            dxf_id_s = rule_node.attrib.get("dxfId")
+            if dxf_id_s is not None:
+                try:
+                    dxf_id = int(dxf_id_s)
+                    if 0 <= dxf_id < len(dxfs_list) and dxfs_list[dxf_id].get("fill_name"):
+                        fill_info = dxfs_list[dxf_id]
+                        for r, c in expand_sqref_range(sqref):
+                            cond_fills[(r, c)] = fill_info
+                except ValueError:
+                    pass
 
     for child in root:
         tag = _local(child.tag)
@@ -520,6 +578,16 @@ def _parse_worksheet(
                         else:
                             value = None
 
+                    fill_hex = style_info.get("fill_hex")
+                    fill_name = style_info.get("fill_name")
+                    fill_source = "static"
+
+                    if not fill_hex and (r_idx, c_idx) in cond_fills:
+                        cf_info = cond_fills[(r_idx, c_idx)]
+                        fill_hex = cf_info["fill_hex"]
+                        fill_name = cf_info["fill_name"]
+                        fill_source = "conditional"
+
                     cell = ParsedCell(
                         ref=ref,
                         row=r_idx,
@@ -534,8 +602,9 @@ def _parse_worksheet(
                         format_code=style_info.get("format_code"),
                         is_date_fmt=is_date_fmt,
                         date_iso=date_iso,
-                        fill_hex=style_info.get("fill_hex"),
-                        fill_name=style_info.get("fill_name"),
+                        fill_hex=fill_hex,
+                        fill_name=fill_name,
+                        fill_source=fill_source,
                         is_hidden_row=is_hidden_row,
                         is_hidden_col=c_idx in hidden_cols_set,
                     )
@@ -594,7 +663,7 @@ def inspect_xlsx_workbook(
 
         rels = _parse_rels(zf, names)
         shared_strings = _parse_shared_strings(zf, names)
-        styles = _parse_styles(zf, names)
+        styles, dxfs = _parse_styles(zf, names)
 
         if date1904:
             findings.append(
@@ -662,6 +731,7 @@ def inspect_xlsx_workbook(
                 date1904=date1904,
                 shared_strings=shared_strings,
                 styles=styles,
+                dxfs=dxfs,
             )
             parsed_sheets.append(ps)
 

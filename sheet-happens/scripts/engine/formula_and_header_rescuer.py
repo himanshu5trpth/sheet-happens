@@ -387,7 +387,11 @@ def audit_formulas_and_colors(
                         ),
                         raw_value=cell.value,
                         suggested_fix="Re-run with --extract-color-labels to persist fill colors into _cell_highlight_color.",
-                        details={"fill_hex": cell.fill_hex, "fill_name": cell.fill_name},
+                        details={
+                            "fill_hex": cell.fill_hex,
+                            "fill_name": cell.fill_name,
+                            "source": getattr(cell, "fill_source", "static"),
+                        },
                     )
                 )
 

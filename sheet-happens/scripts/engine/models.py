@@ -50,6 +50,7 @@ class ParsedCell:
     date_iso: str | None = None
     fill_hex: str | None = None
     fill_name: str | None = None
+    fill_source: str = "static"
     is_hidden_row: bool = False
     is_hidden_col: bool = False
 
